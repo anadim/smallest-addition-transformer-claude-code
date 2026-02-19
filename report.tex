@@ -1,0 +1,400 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{amsmath}
+
+% Colors
+\definecolor{sectionblue}{RGB}{30,30,120}
+\definecolor{subsecblue}{RGB}{50,50,140}
+
+% Section formatting
+\titleformat{\section}{\Large\bfseries\color{sectionblue}}{}{0em}{}[\vspace{-0.5em}\textcolor{sectionblue}{\rule{\textwidth}{0.4pt}}]
+\titleformat{\subsection}{\large\bfseries\color{subsecblue}}{}{0em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries}{}{0em}{}
+
+% Header/footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[C]{\small\textit{Training the Smallest Transformer for 10-Digit Addition}}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\begin{document}
+
+% ===== TITLE PAGE =====
+\begin{titlepage}
+\centering
+\vspace*{3cm}
+{\Huge\bfseries\color{sectionblue} Training the Smallest Transformer\\[0.4cm] for 10-Digit Addition\par}
+\vspace{1.5cm}
+{\color{sectionblue}\rule{0.4\textwidth}{0.4pt}\par}
+\vspace{1.5cm}
+{\Large 6,080 parameters \textbar{} 100.00\% exact-match accuracy\par}
+\vspace{0.3cm}
+{\Large Autoregressive generation \textbar{} 10,000 held-out test problems\par}
+\vspace{2cm}
+{\large\textit{Experiment conducted by Claude (Anthropic)}\par}
+\vspace{0.3cm}
+{\large February 2026\par}
+\vfill
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% ===== SECTION 1: MODEL ARCHITECTURE =====
+\section{Model Architecture}
+
+The model is a decoder-only (GPT-style) causal transformer with pre-LayerNorm, learned positional embeddings, and weight tying between the token embedding matrix and the output projection head. All linear layers use no bias terms to minimize parameter count.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+Type & Decoder-only transformer (GPT-style) \\
+Layers & 2 \\
+Hidden dim ($d_\text{model}$) & 16 \\
+Attention heads & 2 \\
+Head dim & 8 \\
+Feedforward dim & 48 \\
+Vocabulary size & 15 (digits 0--9, \texttt{+}, \texttt{=}, PAD, BOS, EOS) \\
+Context length & 35 tokens (fixed) \\
+Positional encoding & Learned embeddings \\
+Normalization & Pre-LayerNorm \\
+Weight tying & Token embedding = output head \\
+\textbf{Total parameters} & \textbf{6,080} \\
+\bottomrule
+\end{tabular}
+\caption{Model architecture summary}
+\end{table}
+
+\subsection{Parameter Breakdown}
+
+\begin{itemize}[leftmargin=1.5em]
+    \item Token embedding: $15 \times 16 = 240$ (shared with output head via weight tying)
+    \item Position embedding: $35 \times 16 = 560$
+    \item Per-layer attention (QKV + output proj): $16 \times 48 + 16 \times 16 = 1{,}024$ (no bias)
+    \item Per-layer LayerNorms ($\times 2$): $(16 + 16) \times 2 = 64$
+    \item Per-layer FFN: $16 \times 48 + 48 \times 16 = 1{,}536$ (no bias)
+    \item Final LayerNorm: $32$
+\end{itemize}
+
+\noindent\textbf{Total per layer:} $1{,}024 + 64 + 1{,}536 = 2{,}624$. Two layers: $5{,}248$. Plus embeddings ($800$) + final LN ($32$) = \textbf{6,080}.
+
+% ===== SECTION 2: DATA PIPELINE =====
+\section{Data Pipeline}
+
+\subsection{Preprocessing: \texttt{preprocess(A, B)} $\to$ model input}
+
+Both operands are zero-padded to exactly 10 digits:
+
+\begin{verbatim}
+    preprocess(123, 45) -> "0000000123+0000000045="
+\end{verbatim}
+
+\subsection{Target format: Reversed sum, zero-padded to 11 digits}
+
+The sum is zero-padded to 11 digits (the maximum for two 10-digit numbers), then reversed:
+
+\begin{verbatim}
+    123 + 45 = 168
+    -> "00000000168" (padded to 11 digits)
+    -> "86100000000" (reversed)
+\end{verbatim}
+
+\subsection{Postprocessing: \texttt{postprocess(model\_output)} $\to$ C}
+
+\begin{verbatim}
+    "86100000000" -> reverse -> "00000000168" -> int() -> 168
+\end{verbatim}
+
+\subsection{Full sequence format}
+
+\begin{verbatim}
+    <bos>0000000123+0000000045=86100000000<eos>
+\end{verbatim}
+
+All sequences are exactly \textbf{35 tokens} (BOS + 10 + 1 + 10 + 1 + 11 + EOS).
+
+\subsection{Why this format?}
+
+Three critical design choices made this work:
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Fixed-length zero-padded operands.} $A$'s digit at position $i$ is always at token position $i+1$, and $B$'s digit at position $i$ is always at token position $i+12$. This creates \emph{fixed positional correspondence}---the model learns a position-invariant attention pattern rather than having to infer variable offsets.
+
+    \item \textbf{Reversed output.} The model generates the least-significant digit first. This aligns generation order with carry propagation order---each output digit depends only on the corresponding input digits and the carry from the \emph{previous} (already generated) position. Without reversal, the model would need to ``look ahead'' for carries.
+
+    \item \textbf{Fixed-length output.} Every answer is exactly 11 reversed digits. The model never needs to decide when to stop---it always generates exactly 11 digits then EOS. This eliminates a potential failure mode.
+\end{enumerate}
+
+The combination of these three choices transforms addition from ``learn a complex algorithm with variable-length alignment'' into ``learn a simple, position-invariant digit-by-digit function''---which is why even a 6K-parameter model can master it.
+
+% ===== SECTION 3: TRAINING DETAILS =====
+\section{Training Details}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+Optimizer & AdamW ($\beta_1=0.9$, $\beta_2=0.98$) \\
+Learning rate & $10^{-3}$ (peak) \\
+LR schedule & Linear warmup (300 steps) $\to$ cosine decay \\
+Weight decay & 0.1 \\
+Batch size & 512 \\
+Gradient clipping & 1.0 \\
+Training steps & 30,000 (converged at $\sim$22,000) \\
+Examples seen & $\sim$15.4M (30K steps $\times$ 512 batch) \\
+Data generation & Fresh random data each epoch (500K examples) \\
+Operand distribution & Digits 1--10, uniform; operand $\in [0, 10^d - 1]$ \\
+Training time & $\sim$10 minutes on Apple M-series MPS \\
+Loss function & Cross-entropy on answer tokens only (positions 23--34) \\
+Curriculum & None (full 10-digit format from step 0) \\
+\bottomrule
+\end{tabular}
+\caption{Training hyperparameters}
+\end{table}
+
+\subsection{Key training observations}
+
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{No curriculum needed:} Unlike the variable-length format (v1), the padded format works without curriculum learning. The fixed structure means the model sees the same positional pattern regardless of operand size.
+
+    \item \textbf{Fresh data each epoch:} Training data is regenerated with a different seed each epoch, preventing memorization. The $10^{20}$ possible problem space means essentially zero train-test overlap.
+
+    \item \textbf{Loss-only on answer portion:} Cross-entropy loss is masked to only compute on the 11 answer digits + EOS token, not on the input portion.
+\end{itemize}
+
+% ===== SECTION 4: TRAINING CURVES =====
+\section{Training Curves}
+
+\subsection{Training Loss vs.\ Step}
+
+The loss shows a clear \textbf{phase transition} around step 5K--8K, dropping from $\sim$0.2 to $\sim$0.001 over $\sim$2K steps. After step 10K, loss continues declining smoothly to $\sim 5 \times 10^{-6}$.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{plots/plot_training_loss.png}
+\caption{Training loss over 30K steps, showing the characteristic phase transition.}
+\end{figure}
+
+\subsection{Validation/Test Accuracy vs.\ Step}
+
+The accuracy curve shows classic \textbf{grokking}: 0\% for $\sim$4K steps, then a sudden jump to $\sim$85\% at step 5K, reaching 99\%+ by step 8K and 100\% by step 22K.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{plots/plot_accuracy.png}
+\caption{Test accuracy over training, illustrating the grokking phenomenon.}
+\end{figure}
+
+\subsection{Phase Transition Detail (Grokking)}
+
+A closer look at the accuracy curve reveals the dramatic phase transition characteristic of algorithmic learning in transformers. The model spends thousands of steps at near-zero accuracy before suddenly ``grokking'' the addition algorithm.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{plots/plot_grokking.png}
+\caption{Phase transition / grokking detail.}
+\end{figure}
+
+\subsection{Architecture Sweep Results}
+
+Across three sweeps covering 4K to 400K parameters, we identified the minimum viable model size and discovered that width matters more than depth for this task.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{plots/plot_architecture_sweep.png}
+\caption{Architecture sweep---accuracy vs.\ parameter count across all tested configurations.}
+\end{figure}
+
+% ===== SECTION 5: FINAL EVALUATION =====
+\section{Final Evaluation}
+
+Test set: 10,000 problems with both operands sampled uniformly from $[0, 10^{10} - 1]$, using seed=42. Evaluation uses \textbf{fully autoregressive generation} (greedy argmax), not teacher-forced decoding.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Metric} & \textbf{Value} \\
+\midrule
+Exact-match accuracy & $10{,}000 / 10{,}000 = \mathbf{100.00\%}$ \\
+Per-position accuracy & 100.00\% at all 11 output positions \\
+\bottomrule
+\end{tabular}
+\caption{Final test results}
+\end{table}
+
+\subsection{Per answer-digit-count accuracy}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Answer digits} & \textbf{Correct / Total} & \textbf{Accuracy} \\
+\midrule
+9-digit & 58 / 58 & 100.00\% \\
+10-digit & 4,963 / 4,963 & 100.00\% \\
+11-digit & 4,979 / 4,979 & 100.00\% \\
+\bottomrule
+\end{tabular}
+\caption{Accuracy broken down by number of digits in the true answer}
+\end{table}
+
+\subsection{Failure cases}
+
+\textbf{None.} The model achieves perfect accuracy on all 10,000 test problems.
+
+\subsection{Verification audit}
+
+Seven independent checks confirmed the legitimacy of the result:
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Parameter count verified} by summing tensor shapes: exactly 6,080
+    \item \textbf{Autoregressive generation traced} step-by-step: no teacher forcing
+    \item \textbf{Train/test overlap check:} 0 shared examples (fresh random generation)
+    \item \textbf{Test distribution verified:} operands span full 1-to-10 digit range
+    \item \textbf{Adversarial cases} (e.g.\ $9{,}999{,}999{,}999 + 9{,}999{,}999{,}999$): 20/20 correct
+    \item \textbf{Fresh 10K test} with different seed (12345): still 100\%
+    \item \textbf{Checkpoint selection bias:} model at 100\% for 8 consecutive eval windows
+\end{enumerate}
+
+% ===== SECTION 6: EXPERIMENT LOG =====
+\section{Experiment Log}
+
+\subsection{Attempt 1: Variable-length format (FAILED)}
+
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Format:} \texttt{"123+45="} $\to$ \texttt{"861"} (no padding, variable length)
+    \item \textbf{Model:} $d=128$, $L=4$, $ff=512$ (795K params)
+    \item \textbf{Result:} 0\% on 10-digit problems after 4K steps; 100\% on 3-digit problems
+    \item \textbf{Diagnosis:} Variable-length operands create position-dependent attention patterns. The model learns short addition but can't generalize to longer sequences because the digit alignment shifts.
+    \item \textbf{Time spent:} $\sim$17 minutes before stopping
+\end{itemize}
+
+\subsection{Attempt 2: Padded format (SUCCESS)}
+
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Format:} \texttt{"0000000123+0000000045="} $\to$ \texttt{"86100000000"} (zero-padded, reversed)
+    \item \textbf{Model:} $d=128$, $L=4$, $ff=512$ (795K params)
+    \item \textbf{Result:} 98.5\% at step 6K, \textbf{100\% at step 7K} ($\sim$10 min)
+    \item \textbf{Key insight:} Fixed positional alignment is everything.
+\end{itemize}
+
+\subsection{Sweep 1: Large models (64d--128d, 102K--401K params)}
+
+All 5 configs from 102K to 400K params reached 100\% within 5--8K steps:
+
+\begin{itemize}[leftmargin=1.5em]
+    \item $d=64$, $L=2$, $ff=256$ (102K params): 100\% at 8K steps
+    \item $d=64$, $L=4$, $ff=256$ (201K params): 100\% at 5K steps
+    \item $d=96$, $L=3$, $ff=384$ (338K params): 100\% at 5K steps
+    \item $d=128$, $L=2$, $ff=512$ (401K params): 100\% at 5K steps
+\end{itemize}
+
+\subsection{Sweep 2: Tiny models (16d--48d, 7K--58K params)}
+
+\begin{itemize}[leftmargin=1.5em]
+    \item $d=16$, $L=2$, $ff=64$ (7K params): 99.9\% at 8K steps---first ultra-tiny success
+    \item $d=32$, $L=2$, $ff=128$ (26K params): 100\% at 6K steps
+    \item $d=48$, $L=2$, $ff=192$ (58K params): 100\% at 6K steps
+    \item $d=32$, $L=3$ (39K params): \textbf{STUCK at 10\%}---deeper networks fail at small width!
+    \item $d=32$, $L=4$ (51K params): Eventually 100\% at 14K steps after phase transition
+\end{itemize}
+
+\textbf{Critical finding:} Width $>$ depth for this task. 2 layers is optimal; 3 layers at $d=32$ catastrophically fails due to optimization difficulties.
+
+\subsection{Sweep 3: Ultra-tiny models (12d--24d, 4K--15K params)}
+
+\begin{itemize}[leftmargin=1.5em]
+    \item $d=12$, $L=2$, $ff=48$ (4,176 params): \textbf{FAILED}---stuck at $<1\%$. The hard capacity floor.
+    \item $d=16$, $L=2$, $ff=48$ (6,080 params): 99.99\% on 10K test---\textbf{smallest successful model}
+    \item $d=16$, $L=2$, $ff=64$ (7,104 params): 99.9\%---seed sensitivity at the boundary
+    \item $d=24$, $L=2$, $ff=96$ (15K params): 99.96\%
+\end{itemize}
+
+\textbf{Key finding:} Models at the capacity boundary ($d=16$) show grokking and seed sensitivity. This is characteristic of the phase transition boundary.
+
+\subsection{Final training: 6,080-param model}
+
+\begin{itemize}[leftmargin=1.5em]
+    \item Trained for 30K steps, converged to 100\% at step 22K
+    \item Shows classic grokking: 0\% $\to$ 10\% $\to$ 83\% $\to$ 99\% $\to$ 100\% over steps 4K--22K
+    \item Total training time: 10.4 minutes on Apple Silicon MPS
+\end{itemize}
+
+% ===== SECTION 7: KEY INSIGHTS =====
+\section{Key Insights}
+
+\subsection{What worked}
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Zero-padded operands} with fixed positional alignment (THE critical design choice)
+    \item \textbf{Reversed output} for natural carry propagation order
+    \item \textbf{Fixed-length output} (11 digits) eliminating stop-signal learning
+    \item \textbf{Weight tying} between token embedding and output head (saves $\sim$240 params)
+    \item \textbf{No bias terms} in attention and FFN layers (saves params without hurting)
+    \item \textbf{2-layer architecture} (sweet spot: width $>$ depth for this task)
+    \item \textbf{High learning rate} ($10^{-3}$) works well for small models
+    \item \textbf{Fresh data each epoch} preventing memorization
+\end{enumerate}
+
+\subsection{What failed}
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Variable-length format}---the model couldn't learn position-dependent alignment
+    \item \textbf{Deeper models at small width}---$d=32$/$L=3$ stuck at 10\%, $d=32$/$L=4$ slow to converge
+    \item \textbf{$d=12$} (4,176 params)---below the capacity threshold for this task
+    \item \textbf{Curriculum learning}---unnecessary with the padded format
+\end{enumerate}
+
+\subsection{Surprising findings}
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{6,080 parameters suffice for perfect 10-digit addition}---far fewer than prior work suggested.
+
+    \item \textbf{The grokking phenomenon is dramatic:} models sit at 0--10\% accuracy for thousands of steps, then suddenly jump to 99\%+.
+
+    \item \textbf{Width matters more than depth:} A 2-layer/$d=32$ model (26K params) beats a 4-layer/$d=32$ model (51K params) in convergence speed.
+
+    \item \textbf{The capacity threshold is sharp:} $d=12$ (4K params) fails completely, $d=16$ (6K params) succeeds perfectly. There's a critical transition between 4K--6K parameters.
+\end{enumerate}
+
+% ===== SECTION 8: FILES =====
+\section{Files}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{File} & \textbf{Description} \\
+\midrule
+\texttt{src/data.py} & Data pipeline (preprocess, postprocess, dataset) \\
+\texttt{src/model.py} & Transformer model definition \\
+\texttt{src/train.py} & Training script for 6,080-param model \\
+\texttt{src/eval.py} & Evaluation and inference script \\
+\texttt{checkpoints/best.pt} & Best checkpoint (6,080 params, 100\%) \\
+\texttt{results/final\_results.json} & Detailed evaluation results \\
+\texttt{REPORT.md} & Full research report (Markdown) \\
+\texttt{HANDOFF.md} & Technical handoff for future work \\
+\texttt{plots/} & Training curves and sweep plots (4 PNGs) \\
+\bottomrule
+\end{tabular}
+\caption{Repository structure}
+\end{table}
+
+\end{document}

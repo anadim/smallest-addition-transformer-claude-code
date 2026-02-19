@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+*.aux
+*.log
+*.toc
+*.out
+*.synctex.gz

@@ -1,0 +1,25 @@
+{
+  "exact_match_accuracy": 1.0,
+  "correct": 10000,
+  "total": 10000,
+  "per_position_accuracy": [
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0
+  ],
+  "per_ndigits_accuracy": {
+    "9": 1.0,
+    "10": 1.0,
+    "11": 1.0
+  },
+  "num_failures": 0,
+  "failures": []
+}
